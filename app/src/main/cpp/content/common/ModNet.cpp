@@ -1,5 +1,6 @@
 #include "content/common/ModNet.h"
 #include "content/common/GameTexts.h"
+#include "core/Config.h"
 #include "core/Log.h"
 #include "hook/HookManager.h"
 #include "il2cpp/Api.h"
