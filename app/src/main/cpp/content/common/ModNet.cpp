@@ -7,6 +7,7 @@
 #include "il2cpp/Signature.h"
 
 #include <sys/system_properties.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -188,13 +189,26 @@ void hkRead(Il2CppObject* self, Il2CppObject* reader, int32_t userId, int32_t re
     handler(payload, static_cast<int32_t>(bytes->length), client ? 256 : userId);
 }
 
+// By default the client looks like plain Terraria and does not announce Bunny Loader to servers.
+// To join a real Bunny Loader server with mods, create an empty file named "announce" in the app's
+// data folder (the folder that contains bunny_packs), e.g. Android/data/<app package>/announce.
+// It is checked on every connection, so no restart is needed; delete the file to hide again.
+bool announceEnabled() {
+    std::string base = config().modsDir;
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    const size_t cut = base.find_last_of('/');
+    if (cut == std::string::npos) return false;
+    base.resize(cut);
+    return access((base + "/announce").c_str(), F_OK) == 0;
+}
+
 using SendDataFn = void (*)(int32_t, int32_t, int32_t, Il2CppObject*, int32_t, float, float, float, int32_t, int32_t, int32_t,
                             const MethodInfo*);
 SendDataFn g_origSendData = nullptr;
 
 void hkSendData(int32_t msgType, int32_t remote, int32_t ignore, Il2CppObject* text, int32_t number, float n2, float n3, float n4,
                 int32_t n5, int32_t n6, int32_t n7, const MethodInfo* method) {
-    if (msgType == kRequestWorld && gameNetMode() == 1 && g_refs.clientUuid) {
+    if (msgType == kRequestWorld && gameNetMode() == 1 && g_refs.clientUuid && announceEnabled()) {
         g_welcomed.store(false, std::memory_order_release);
         g_serverRules.store(kRuleCheats, std::memory_order_relaxed);
         std::string hello;
@@ -249,10 +263,12 @@ void kickSelf(Il2CppObject* self, const std::string& reason, int32_t* messageTyp
 }
 
 bool guardWorldData(Il2CppObject* self, int32_t* messageType, const MethodInfo* method) {
-    if (g_welcomed.load(std::memory_order_acquire)) return false;
-    BL_WARN("net: not a Bunny Loader server; leaving");
-    kickSelf(self, gameText("ServerVanillaRefused"), messageType, method);
-    return true;
+    (void)self;
+    (void)messageType;
+    (void)method;
+    // Vanilla / TShock server: do not kick ourselves, keep joining.
+    if (!g_welcomed.load(std::memory_order_acquire)) BL_WARN("net: not a Bunny Loader server; joining anyway");
+    return false;
 }
 
 void sendWelcome(int32_t client) {
@@ -329,6 +345,7 @@ bool sendManagedPacket(const uint8_t* data, int32_t length, int32_t toClient, in
     if (!resolve() || !data || length < 0) return false;
     const int32_t mode = gameNetMode();
     if (mode == 0) return false;
+    if (mode == 1 && !g_welcomed.load(std::memory_order_acquire)) return false;
     auto& a = il2cpp::api();
     Il2CppObject* boxed = a.object_new(g_refs.packet);
     if (!boxed) return false;
