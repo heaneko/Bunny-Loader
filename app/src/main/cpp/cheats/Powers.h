@@ -1,4 +1,6 @@
 #pragma once
+#include <string>
+#include <vector>
 
 namespace bl::runtime {
 
@@ -39,6 +41,7 @@ enum class Power : int {
     FrostMoon = 33,
     Party = 34,
     Sandstorm = 35,
+    FreeCam = 36,
     Count
 };
 
@@ -62,5 +65,18 @@ int worldRainPosition();
 int worldWindPosition();
 
 void tickPowers();
+
+// Extras: player inspector, item inspector, tile manipulation. Every request is
+// queued and executed on the game thread inside tickPowers(); snapshots are
+// refreshed there too, so the UI thread never touches managed memory.
+void setInspectorActive(bool on);
+std::vector<std::string> playerSnapshot();
+void requestPlayerTeleport(int index);
+void setPlayerFollow(int index);
+std::vector<std::string> itemSnapshot();
+void setItemInspectSlot(int slot);
+void requestItemField(int slot, const std::string& name, double value);
+void requestTileAction(int action, int radius, int type);
+
 
 }

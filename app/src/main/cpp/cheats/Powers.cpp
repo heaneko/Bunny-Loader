@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -28,7 +29,7 @@ constexpr int kPowerCount = static_cast<int>(Power::Count);
 
 constexpr int kMaxLevel[] = {3, 2, 2, 1, 1, 1, 1, 1, 1, 2, 1, 1, kSliderLevels, kSliderLevels, 1,
                              kSliderLevels, 1, 1, 1, 2, 4, 1, 1, 2, 1,
-                             1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+                             1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 static_assert(std::size(kMaxLevel) == kPowerCount, "one maximum level per power");
 
 constexpr float kDamage[] = {1.f, 2.f, 5.f, 10.f};
@@ -37,6 +38,7 @@ constexpr float kJumpBoost[] = {0.f, 5.f, 10.f};
 constexpr float kToolSpeed = 0.25f;
 
 constexpr float kFlySpeed[] = {0.f, 10.f, 22.f};
+constexpr float kFreeCamSpeed = 30.f;
 constexpr float kTeleportDistance = 160.f;
 constexpr float kWorldMargin = 640.f;
 constexpr int kGraceStillFrames = 10;
@@ -590,6 +592,12 @@ void applyPowers(Il2CppObject* p) {
     if (levelOf(Power::Fly) > 0) {
         field<uint8_t>(p, P.noFallDmg) = 1;
     }
+    if (levelOf(Power::FreeCam) > 0) {
+        field<uint8_t>(p, P.noFallDmg) = 1;
+        field<uint8_t>(p, P.creativeGodMode) = 1;
+        int32_t& lifeRef = field<int32_t>(p, P.statLife);
+        if (lifeRef < field<int32_t>(p, P.statLifeMax2)) lifeRef = field<int32_t>(p, P.statLifeMax2);
+    }
     if (levelOf(Power::Minions) > 0) {
         field<int32_t>(p, P.maxMinions) = kUnlimitedMinions;
         field<int32_t>(p, P.maxTurrets) = kUnlimitedMinions;
@@ -623,7 +631,7 @@ void hkResetEffects(Il2CppObject* self, const MethodInfo* m) {
 using PlayerUpdateFn = void (*)(Il2CppObject*, int32_t, const MethodInfo*);
 PlayerUpdateFn g_origPlayerUpdate = nullptr;
 
-void flyUpdate(Il2CppObject* self, int32_t i, const MethodInfo* m, int n) {
+void flyUpdate(Il2CppObject* self, int32_t i, const MethodInfo* m, float speed) {
     const Vec2 before = field<Vec2>(self, F.position);
     g_origPlayerUpdate(self, i, m);
     if (field<uint8_t>(self, F.dead)) return;
@@ -638,7 +646,7 @@ void flyUpdate(Il2CppObject* self, int32_t i, const MethodInfo* m, int n) {
     if (field<uint8_t>(self, F.controlUp) || field<uint8_t>(self, F.controlJump)) dy -= 1.f;
     if (field<uint8_t>(self, F.controlDown)) dy += 1.f;
 
-    Vec2 next{before.x + dx * kFlySpeed[n], before.y + dy * kFlySpeed[n]};
+    Vec2 next{before.x + dx * speed, before.y + dy * speed};
     const float left = readStatic<float>(M.leftWorld) + kWorldMargin;
     const float top = readStatic<float>(M.topWorld) + kWorldMargin;
     const float right = readStatic<float>(M.rightWorld) - kWorldMargin -
@@ -659,11 +667,16 @@ int32_t g_manaBeforeRefill = -1;
 
 bool godKeepsMana() { return levelOf(Power::God) > 0 && levelOf(Power::Mana) == 0; }
 
+void followTarget(Il2CppObject* self);
+
 void hkPlayerUpdate(Il2CppObject* self, int32_t i, const MethodInfo* m) {
     const bool local = i == g_localPlayer.load(std::memory_order_relaxed) && inWorld();
     const int fly = local && g_flyRefs ? levelOf(Power::Fly) : 0;
-    if (fly > 0) flyUpdate(self, i, m, fly);
+    const int freeCam = local && g_flyRefs ? levelOf(Power::FreeCam) : 0;
+    if (freeCam > 0) flyUpdate(self, i, m, kFreeCamSpeed);
+    else if (fly > 0) flyUpdate(self, i, m, kFlySpeed[fly]);
     else g_origPlayerUpdate(self, i, m);
+    if (local) followTarget(self);
     if (local) g_manaBeforeRefill = godKeepsMana() ? field<int32_t>(self, P.statMana) : -1;
 }
 
@@ -1515,6 +1528,382 @@ bool setWorldPowerFromNet(int id, int level) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Extras: FreeCam bookkeeping, player inspector, item inspector, tile tools.
+// Everything below runs on the game thread (tickPowers). The UI thread only
+// sets atomics / enqueues requests and reads mutex-protected text snapshots.
+// Every reference is resolved defensively: if the game build lacks a member,
+// the matching feature logs once and stays disabled instead of crashing.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct ItemFieldDef { const char* name; char type; int32_t offset; };
+ItemFieldDef g_itemFields[] = {
+    {"damage", 'i', -1}, {"crit", 'i', -1}, {"knockBack", 'f', -1}, {"useTime", 'i', -1},
+    {"useAnimation", 'i', -1}, {"shootSpeed", 'f', -1}, {"scale", 'f', -1}, {"stack", 'i', -1},
+    {"maxStack", 'i', -1}, {"mana", 'i', -1}, {"defense", 'i', -1}, {"pick", 'i', -1},
+    {"axe", 'i', -1}, {"hammer", 'i', -1}, {"shoot", 'i', -1}, {"healLife", 'i', -1},
+    {"healMana", 'i', -1}, {"autoReuse", 'b', -1}, {"useTurn", 'b', -1}, {"noMelee", 'b', -1},
+    {"noUseGraphic", 'b', -1}, {"channel", 'b', -1},
+};
+constexpr int kItemFieldCount = static_cast<int>(std::size(g_itemFields));
+
+struct ExtraRefs {
+    int32_t selectedItem = -1, playerName = -1, itemName = -1;
+    const MethodInfo *killTile = nullptr, *placeTile = nullptr, *killWall = nullptr,
+        *placeWall = nullptr;
+    bool players = false, items = false, tiles = false;
+} X;
+State g_extraRefs = State::NotTried;
+
+std::atomic<int> g_followTarget{-1};
+std::atomic<bool> g_inspectorOn{false};
+std::atomic<int> g_tpRequest{-1};
+std::atomic<int> g_itemSlot{-1};
+
+struct ItemWrite { int slot; int field; double value; };
+struct TileJob { int action, radius, type; };
+
+std::mutex g_extraMx;
+std::vector<std::string> g_playerLines, g_itemLines;
+std::vector<ItemWrite> g_itemWrites;
+std::vector<TileJob> g_tileJobs;
+int g_extraFrame = 0;
+
+bool g_wasFreeCam = false;
+bool g_haveOrigin = false;
+Vec2 g_origin{0.f, 0.f};
+
+constexpr int kMaxTileRadius = 20;
+constexpr int kInspectorEveryFrames = 12;
+
+std::string utf8(Il2CppString* s) {
+    std::string out;
+    if (!s || s->length <= 0) return out;
+    const char16_t* c = s->chars;
+    for (int32_t i = 0; i < s->length; ++i) {
+        uint32_t cp = c[i];
+        if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < s->length && c[i + 1] >= 0xDC00 && c[i + 1] < 0xE000) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (c[i + 1] - 0xDC00);
+            ++i;
+        }
+        if (cp < 0x80) out += static_cast<char>(cp);
+        else if (cp < 0x800) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) { out += static_cast<char>(0xE0 | (cp >> 12)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+        else { out += static_cast<char>(0xF0 | (cp >> 18)); out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+    }
+    for (char& ch : out) if (ch == '|' || ch == '\n') ch = ' ';
+    return out;
+}
+
+bool resolveExtraRefs() {
+    using namespace il2cpp;
+    Il2CppClass* player = findClass({"Terraria", "Player", {}});
+    Il2CppClass* item = findClass({"Terraria", "Item", {}});
+    Il2CppClass* worldGen = findClass({"Terraria", "WorldGen", {}});
+    if (!player || !item) { BL_ERROR("extras: Player/Item not resolved; inspectors stay disabled"); return false; }
+
+    X.selectedItem = fieldOffset(player, "selectedItem");
+    X.playerName = fieldOffset(player, "name");
+    X.itemName = fieldOffset(item, "_nameOverride");
+    for (auto& f : g_itemFields) f.offset = fieldOffset(item, f.name);
+
+    X.players = g_flyRefs && X.playerName >= 0 && W.player && W.playerActive >= 0 &&
+                F.position >= 0 && P.statLife >= 0;
+    X.items = g_inventoryRefs && X.selectedItem >= 0;
+    if (!X.players) BL_ERROR("extras: player references missing; Player Inspector stays disabled");
+    if (!X.items) BL_ERROR("extras: inventory references missing; Item Inspector stays disabled");
+
+    X.killTile = methodBySignature(worldGen, "void KillTile(int i, int j, bool fail, bool effectOnly, bool noItem)");
+    X.placeTile = methodBySignature(worldGen, "bool PlaceTile(int i, int j, int Type, bool mute, bool forced, int plr, int style)");
+    X.killWall = methodBySignature(worldGen, "void KillWall(int i, int j, bool fail)");
+    X.placeWall = methodBySignature(worldGen, "void PlaceWall(int i, int j, int Type, bool mute)");
+    X.tiles = W.maxTilesX && W.maxTilesY && F.position >= 0 &&
+              (X.killTile || X.placeTile || X.killWall || X.placeWall);
+    if (!X.tiles) BL_ERROR("extras: WorldGen tile methods missing; Tile Manipulation stays disabled");
+    return true;
+}
+
+Il2CppObject* playerAt(int index) {
+    if (!W.player) return nullptr;
+    auto* players = readStatic<Il2CppArray*>(W.player);
+    if (index < 0 || !players || static_cast<uintptr_t>(index) >= players->length) return nullptr;
+    return static_cast<Il2CppObject**>(arrayData(players))[index];
+}
+
+Il2CppObject* itemAt(Il2CppObject* p, int slot) {
+    auto* inv = field<Il2CppArray*>(p, W.inventory);
+    if (!inv || slot < 0 || static_cast<uintptr_t>(slot) >= inv->length) return nullptr;
+    return static_cast<Il2CppObject**>(arrayData(inv))[slot];
+}
+
+int resolveSlot(Il2CppObject* p, int slot) {
+    if (slot >= 0) return slot;
+    const int held = field<int32_t>(p, X.selectedItem);
+    return held >= 0 ? held : 0;
+}
+
+std::string fmtNum(double v) {
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "%.3f", v);
+    std::string s = buf;
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+    return s.empty() ? "0" : s;
+}
+
+void snapshotPlayers() {
+    std::vector<std::string> lines;
+    auto* players = readStatic<Il2CppArray*>(W.player);
+    const int self = g_localPlayer.load(std::memory_order_relaxed);
+    Il2CppObject* me = playerAt(self);
+    const Vec2 mine = me ? field<Vec2>(me, F.position) : Vec2{0.f, 0.f};
+    const int n = players ? static_cast<int>(std::min<uintptr_t>(players->length, 255)) : 0;
+    for (int i = 0; i < n; ++i) {
+        Il2CppObject* p = static_cast<Il2CppObject**>(arrayData(players))[i];
+        if (!p || !field<uint8_t>(p, W.playerActive)) continue;
+        const Vec2 pos = field<Vec2>(p, F.position);
+        const float dx = pos.x - mine.x, dy = pos.y - mine.y;
+        std::string line = std::to_string(i) + "|" + utf8(field<Il2CppString*>(p, X.playerName)) + "|" +
+            std::to_string(field<int32_t>(p, P.statLife)) + "|" +
+            std::to_string(field<int32_t>(p, P.statLifeMax2)) + "|" +
+            std::to_string(static_cast<int>(pos.x / 16.f)) + "|" +
+            std::to_string(static_cast<int>(pos.y / 16.f)) + "|" +
+            std::to_string(static_cast<int>(std::sqrt(dx * dx + dy * dy) / 16.f)) + "|" +
+            std::to_string(field<uint8_t>(p, F.dead) ? 1 : 0) + "|" + (i == self ? "1" : "0");
+        lines.push_back(std::move(line));
+    }
+    std::lock_guard<std::mutex> l(g_extraMx);
+    g_playerLines.swap(lines);
+}
+
+void snapshotItem(Il2CppObject* me) {
+    std::vector<std::string> lines;
+    const int slot = resolveSlot(me, g_itemSlot.load(std::memory_order_relaxed));
+    Il2CppObject* item = itemAt(me, slot);
+    if (item) {
+        lines.push_back("slot|" + std::to_string(slot));
+        for (const auto& f : g_itemFields) {
+            if (f.offset < 0) continue;
+            double v = 0;
+            if (f.type == 'i') v = field<int32_t>(item, f.offset);
+            else if (f.type == 'f') v = field<float>(item, f.offset);
+            else v = field<uint8_t>(item, f.offset) ? 1 : 0;
+            lines.push_back(std::string(f.name) + "|" + std::string(1, f.type) + "|" + fmtNum(v));
+        }
+    }
+    std::lock_guard<std::mutex> l(g_extraMx);
+    g_itemLines.swap(lines);
+}
+
+void applyItemWrites(Il2CppObject* me, std::vector<ItemWrite>& writes) {
+    for (const ItemWrite& w : writes) {
+        if (w.field < 0 || w.field >= kItemFieldCount) continue;
+        const ItemFieldDef& f = g_itemFields[w.field];
+        if (f.offset < 0) continue;
+        Il2CppObject* item = itemAt(me, resolveSlot(me, w.slot));
+        if (!item) continue;
+        if (f.type == 'i') {
+            double v = w.value;
+            if (v > 2000000000.0) v = 2000000000.0;
+            if (v < -2000000000.0) v = -2000000000.0;
+            field<int32_t>(item, f.offset) = static_cast<int32_t>(v);
+        } else if (f.type == 'f') {
+            field<float>(item, f.offset) = static_cast<float>(w.value);
+        } else {
+            field<uint8_t>(item, f.offset) = w.value != 0.0 ? 1 : 0;
+        }
+    }
+}
+
+void runTileJob(Il2CppObject* me, const TileJob& job) {
+    if (!X.tiles || !W.netMode) return;
+    if (readStatic<int32_t>(W.netMode) == kNetClient) return;
+    const Vec2 pos = field<Vec2>(me, F.position);
+    const int cx = static_cast<int>((pos.x + field<int32_t>(me, F.width) * 0.5f) / 16.f);
+    const int cy = static_cast<int>((pos.y + field<int32_t>(me, F.height) * 0.5f) / 16.f);
+    const int r = std::max(0, std::min(job.radius, kMaxTileRadius));
+    const int maxX = readStatic<int32_t>(W.maxTilesX), maxY = readStatic<int32_t>(W.maxTilesY);
+    using KillTileFn = void (*)(int32_t, int32_t, bool, bool, bool, const MethodInfo*);
+    using PlaceTileFn = bool (*)(int32_t, int32_t, int32_t, bool, bool, int32_t, int32_t, const MethodInfo*);
+    using KillWallFn = void (*)(int32_t, int32_t, bool, const MethodInfo*);
+    using PlaceWallFn = void (*)(int32_t, int32_t, int32_t, bool, const MethodInfo*);
+    for (int y = cy - r; y <= cy + r; ++y) {
+        for (int x = cx - r; x <= cx + r; ++x) {
+            if (x < 10 || y < 10 || x >= maxX - 10 || y >= maxY - 10) continue;
+            switch (job.action) {
+            case 0:
+                if (X.killTile) reinterpret_cast<KillTileFn>(il2cpp::methodPointer(X.killTile))(x, y, false, false, true, X.killTile);
+                break;
+            case 1:
+                if (X.placeTile) reinterpret_cast<PlaceTileFn>(il2cpp::methodPointer(X.placeTile))(x, y, job.type, true, true, -1, 0, X.placeTile);
+                break;
+            case 2:
+                if (X.killWall) reinterpret_cast<KillWallFn>(il2cpp::methodPointer(X.killWall))(x, y, false, X.killWall);
+                break;
+            case 3:
+                if (X.placeWall) reinterpret_cast<PlaceWallFn>(il2cpp::methodPointer(X.placeWall))(x, y, job.type, true, X.placeWall);
+                break;
+            default:
+                break;
+            }
+        }
+    }
+}
+
+void followTarget(Il2CppObject* self) {
+    const int t = g_followTarget.load(std::memory_order_relaxed);
+    if (t < 0 || !g_flyRefs || !X.players) return;
+    if (t == field<int32_t>(self, P.whoAmI)) return;
+    Il2CppObject* target = playerAt(t);
+    if (!target || !field<uint8_t>(target, W.playerActive)) {
+        g_followTarget.store(-1, std::memory_order_relaxed);
+        return;
+    }
+    field<Vec2>(self, F.position) = field<Vec2>(target, F.position);
+    field<Vec2>(self, F.velocity) = Vec2{0.f, 0.f};
+    const int32_t tileY = static_cast<int32_t>(field<Vec2>(self, F.position).y / 16.f);
+    field<int32_t>(self, F.fallStart) = tileY;
+    field<int32_t>(self, F.fallStart2) = tileY;
+    field<uint8_t>(self, P.noFallDmg) = 1;
+}
+
+void freeCamTransition() {
+    const bool on = levelOf(Power::FreeCam) > 0 && inWorld();
+    if (on == g_wasFreeCam) return;
+    g_wasFreeCam = on;
+    if (g_refs != State::Ok || !g_flyRefs) return;
+    Il2CppObject* p = localPlayer();
+    if (!p) return;
+    if (on) {
+        g_origin = field<Vec2>(p, F.position);
+        g_haveOrigin = true;
+    } else if (g_haveOrigin) {
+        g_haveOrigin = false;
+        if (!field<uint8_t>(p, F.dead)) {
+            field<Vec2>(p, F.position) = g_origin;
+            field<Vec2>(p, F.velocity) = Vec2{0.f, 0.f};
+            const int32_t tileY = static_cast<int32_t>(g_origin.y / 16.f);
+            field<int32_t>(p, F.fallStart) = tileY;
+            field<int32_t>(p, F.fallStart2) = tileY;
+            g_fallGrace = true;
+            g_graceFell = false;
+            g_graceStill = 0;
+        }
+    }
+}
+
+bool extrasPending() {
+    if (g_inspectorOn.load(std::memory_order_relaxed)) return true;
+    if (g_tpRequest.load(std::memory_order_relaxed) >= 0) return true;
+    if (g_followTarget.load(std::memory_order_relaxed) >= 0) return true;
+    std::lock_guard<std::mutex> l(g_extraMx);
+    return !g_itemWrites.empty() || !g_tileJobs.empty();
+}
+
+void tickExtras() {
+    if (!inWorld()) {
+        g_followTarget.store(-1, std::memory_order_relaxed);
+        g_tpRequest.store(-1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> l(g_extraMx);
+        g_itemWrites.clear();
+        g_tileJobs.clear();
+        return;
+    }
+    if (!extrasPending()) return;
+    if (g_extraRefs == State::NotTried) g_extraRefs = resolveExtraRefs() ? State::Ok : State::Failed;
+    if (g_extraRefs != State::Ok) {
+        std::lock_guard<std::mutex> l(g_extraMx);
+        g_itemWrites.clear();
+        g_tileJobs.clear();
+        g_tpRequest.store(-1, std::memory_order_relaxed);
+        return;
+    }
+    Il2CppObject* me = localPlayer();
+    if (!me) return;
+
+    const int tp = g_tpRequest.exchange(-1, std::memory_order_relaxed);
+    if (tp >= 0 && X.players && tp != g_localPlayer.load(std::memory_order_relaxed) && !field<uint8_t>(me, F.dead)) {
+        Il2CppObject* target = playerAt(tp);
+        if (target && field<uint8_t>(target, W.playerActive)) {
+            field<Vec2>(me, F.position) = field<Vec2>(target, F.position);
+            field<Vec2>(me, F.velocity) = Vec2{0.f, 0.f};
+            const int32_t tileY = static_cast<int32_t>(field<Vec2>(me, F.position).y / 16.f);
+            field<int32_t>(me, F.fallStart) = tileY;
+            field<int32_t>(me, F.fallStart2) = tileY;
+            g_fallGrace = true;
+            g_graceFell = false;
+            g_graceStill = 0;
+        }
+    }
+
+    std::vector<ItemWrite> writes;
+    std::vector<TileJob> jobs;
+    {
+        std::lock_guard<std::mutex> l(g_extraMx);
+        writes.swap(g_itemWrites);
+        jobs.swap(g_tileJobs);
+    }
+    if (X.items && !writes.empty()) applyItemWrites(me, writes);
+    if (!field<uint8_t>(me, F.dead)) {
+        for (const TileJob& j : jobs) runTileJob(me, j);
+    }
+
+    if (g_inspectorOn.load(std::memory_order_relaxed) && ++g_extraFrame >= kInspectorEveryFrames) {
+        g_extraFrame = 0;
+        if (X.players) snapshotPlayers();
+        if (X.items) snapshotItem(me);
+    }
+}
+
+}
+
+void setInspectorActive(bool on) {
+    g_inspectorOn.store(on, std::memory_order_relaxed);
+    g_extraFrame = kInspectorEveryFrames;
+    if (!on) {
+        std::lock_guard<std::mutex> l(g_extraMx);
+        g_playerLines.clear();
+        g_itemLines.clear();
+    }
+}
+
+std::vector<std::string> playerSnapshot() {
+    std::lock_guard<std::mutex> l(g_extraMx);
+    return g_playerLines;
+}
+
+void requestPlayerTeleport(int index) { g_tpRequest.store(index, std::memory_order_relaxed); }
+
+void setPlayerFollow(int index) { g_followTarget.store(index, std::memory_order_relaxed); }
+
+std::vector<std::string> itemSnapshot() {
+    std::lock_guard<std::mutex> l(g_extraMx);
+    return g_itemLines;
+}
+
+void setItemInspectSlot(int slot) {
+    g_itemSlot.store(slot < 0 ? -1 : std::min(slot, kInventorySlots - 1), std::memory_order_relaxed);
+    g_extraFrame = kInspectorEveryFrames;
+}
+
+void requestItemField(int slot, const std::string& name, double value) {
+    if (!std::isfinite(value)) return;
+    for (int i = 0; i < kItemFieldCount; ++i) {
+        if (name != g_itemFields[i].name) continue;
+        std::lock_guard<std::mutex> l(g_extraMx);
+        if (g_itemWrites.size() < 64) g_itemWrites.push_back({slot, i, value});
+        return;
+    }
+}
+
+void requestTileAction(int action, int radius, int type) {
+    if (action < 0 || action > 3) return;
+    std::lock_guard<std::mutex> l(g_extraMx);
+    if (g_tileJobs.size() < 8) g_tileJobs.push_back({action, radius, type});
+}
+
 void setPower(int id, int level) {
     if (id < 0 || id >= kPowerCount) return;
     if (level < 0) level = 0;
@@ -1540,6 +1929,8 @@ void tickPowers() {
     if (cheatsBlocked()) {
         for (int i = 0; i < kPowerCount; ++i) g_level[i].store(0, std::memory_order_relaxed);
         g_timeRequest.store(-1, std::memory_order_relaxed);
+        g_followTarget.store(-1, std::memory_order_relaxed);
+        g_tpRequest.store(-1, std::memory_order_relaxed);
     }
     updateWorldState();
     if (isNetClientOnly()) forwardWorldPowers();
@@ -1557,11 +1948,13 @@ void tickPowers() {
         g_graceStill = 0;
     }
     g_wasFlying = flying;
+    freeCamTransition();
     if (!inWorld()) g_fallGrace = false;
     if (g_fallGrace) resetHook = true;
     g_anyPlayerPower.store(resetHook, std::memory_order_relaxed);
     const bool pending = g_timeRequest.load(std::memory_order_relaxed) >= 0 || g_revealX >= 0 ||
-                         g_revealWait >= 0 || !g_streams.empty();
+                         g_revealWait >= 0 || !g_streams.empty() ||
+                         extrasPending();
     if (!any && !pending && !g_fallGrace && g_rainApplied == 0 && g_windApplied == 0) {
         g_haveFrozenTime = false;
         return;
@@ -1585,7 +1978,9 @@ void tickPowers() {
         }
     }
     const bool keepMana = godKeepsMana() && g_revengeUpdate;
-    if (((levelOf(Power::Fly) > 0 && g_flyRefs) || keepMana) && g_playerUpdate &&
+    const bool needUpdateHook = g_flyRefs && (levelOf(Power::Fly) > 0 || levelOf(Power::FreeCam) > 0 ||
+                                              g_followTarget.load(std::memory_order_relaxed) >= 0);
+    if ((needUpdateHook || keepMana) && g_playerUpdate &&
         g_playerUpdateHook == State::NotTried) {
         g_playerUpdateHook = installHook("Player.Update", g_playerUpdate, &hkPlayerUpdate,
                                          &g_origPlayerUpdate);
@@ -1612,6 +2007,7 @@ void tickPowers() {
         unlockBestiary();
     }
     tickWorldPowers();
+    tickExtras();
 }
 
 }
