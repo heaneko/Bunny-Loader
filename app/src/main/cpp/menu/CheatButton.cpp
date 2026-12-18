@@ -299,6 +299,45 @@ jobjectArray toJavaStrings(JNIEnv* env, const std::vector<std::string>& v) {
     return out;
 }
 
+void JNICALL jni_setInspectorActive(JNIEnv*, jclass, jboolean on) {
+    bl::runtime::setInspectorActive(on == JNI_TRUE);
+}
+
+jobjectArray JNICALL jni_playerSnapshot(JNIEnv* env, jclass) {
+    return toJavaStrings(env, bl::runtime::playerSnapshot());
+}
+
+void JNICALL jni_playerTeleport(JNIEnv*, jclass, jint index) {
+    if (bl::runtime::cheatsBlocked()) return;
+    bl::runtime::requestPlayerTeleport(index);
+}
+
+void JNICALL jni_playerFollow(JNIEnv*, jclass, jint index) {
+    if (bl::runtime::cheatsBlocked()) return;
+    bl::runtime::setPlayerFollow(index);
+}
+
+jobjectArray JNICALL jni_itemSnapshot(JNIEnv* env, jclass) {
+    return toJavaStrings(env, bl::runtime::itemSnapshot());
+}
+
+void JNICALL jni_itemSlot(JNIEnv*, jclass, jint slot) {
+    bl::runtime::setItemInspectSlot(slot);
+}
+
+void JNICALL jni_itemSet(JNIEnv* env, jclass, jint slot, jstring name, jdouble value) {
+    if (bl::runtime::cheatsBlocked() || !name) return;
+    const char* c = env->GetStringUTFChars(name, nullptr);
+    if (!c) return;
+    bl::runtime::requestItemField(slot, std::string(c), value);
+    env->ReleaseStringUTFChars(name, c);
+}
+
+void JNICALL jni_tileAction(JNIEnv*, jclass, jint action, jint radius, jint type) {
+    if (bl::runtime::cheatsBlocked()) return;
+    bl::runtime::requestTileAction(action, radius, type);
+}
+
 jint JNICALL jni_vanillaItemCount(JNIEnv*, jclass) { return runtime::kVanillaItemCount; }
 
 jobjectArray JNICALL jni_modItemTextures(JNIEnv* env, jclass) {
@@ -508,6 +547,14 @@ void installCheatButton() {
         {"nRestartReady", "()Z", reinterpret_cast<void*>(&jni_restartReady)},
         {"nSetGameFrozen", "(Z)V", reinterpret_cast<void*>(&jni_setGameFrozen)},
         {"nCheatsBlocked", "()Z", reinterpret_cast<void*>(&jni_cheatsBlocked)},
+        {"nSetInspectorActive", "(Z)V", reinterpret_cast<void*>(&jni_setInspectorActive)},
+        {"nPlayerSnapshot", "()[Ljava/lang/String;", reinterpret_cast<void*>(&jni_playerSnapshot)},
+        {"nPlayerTeleport", "(I)V", reinterpret_cast<void*>(&jni_playerTeleport)},
+        {"nPlayerFollow", "(I)V", reinterpret_cast<void*>(&jni_playerFollow)},
+        {"nItemSnapshot", "()[Ljava/lang/String;", reinterpret_cast<void*>(&jni_itemSnapshot)},
+        {"nItemSlot", "(I)V", reinterpret_cast<void*>(&jni_itemSlot)},
+        {"nItemSet", "(ILjava/lang/String;D)V", reinterpret_cast<void*>(&jni_itemSet)},
+        {"nTileAction", "(III)V", reinterpret_cast<void*>(&jni_tileAction)},
     };
     if (env->RegisterNatives(bridge, nm, sizeof(nm) / sizeof(nm[0])) != JNI_OK) {
         checkExc(env, "RegisterNatives");
