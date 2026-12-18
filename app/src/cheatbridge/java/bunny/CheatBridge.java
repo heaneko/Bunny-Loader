@@ -80,6 +80,14 @@ public class CheatBridge {
     public static native void nSetPower(int id, int level);
     public static native boolean nInWorld();
     public static native boolean nCheatsBlocked();
+    public static native void nSetInspectorActive(boolean on);
+    public static native String[] nPlayerSnapshot();
+    public static native void nPlayerTeleport(int index);
+    public static native void nPlayerFollow(int index);
+    public static native String[] nItemSnapshot();
+    public static native void nItemSlot(int slot);
+    public static native void nItemSet(int slot, String name, double value);
+    public static native void nTileAction(int action, int radius, int type);
     public static native void nSetTimeOfDay(int which);
     public static native int[] nWorldState();
     public static native int nVanillaItemCount();
@@ -102,19 +110,50 @@ public class CheatBridge {
     public static native void nSetGameFrozen(boolean on);
     public static native boolean nRestartReady();
 
-    static final int PANEL      = 0xFF3F5297;
-    static final int PANEL_DARK = 0xFF2C3A6B;
-    static final int PANEL_LIT  = 0xFF5468B4;
+    static int PANEL      = 0xFF3F5297;
+    static int PANEL_DARK = 0xFF2C3A6B;
+    static int PANEL_LIT  = 0xFF5468B4;
     static final int OUTLINE    = 0xFF131625;
     static final int GRASS      = 0xFF22A851;
     static final int GRASS_LIT  = 0xFF2EED52;
     static final int INK        = 0xFFFFFFFF;
     static final int INK_DIM    = 0xFFC3CBEA;
     static final int SCRIM      = 0xC0000000;
-    static final int BUTTON      = 0xFF5268B6;
-    static final int WELL = 0xFF2C3A6B;
+    static int BUTTON      = 0xFF5268B6;
+    static int WELL = 0xFF2C3A6B;
     static final int GOLD = 0xFFE9B43A, GOLD_OUTLINE = 0xFF3A2608;
-    static final int SELECTED = 0xFF4A5FB0, SELECTED_OUTLINE = 0xFFEBE27F;
+    static int SELECTED = 0xFF4A5FB0;
+    static final int SELECTED_OUTLINE = 0xFFEBE27F;
+
+    // PANEL, PANEL_DARK, PANEL_LIT, BUTTON, WELL, SELECTED
+    static final String[] THEME_KEYS = {"ThemeClassic", "ThemeCrimson", "ThemeForest", "ThemeNight", "ThemeViolet"};
+    static final int[][] THEMES = {
+        {0xFF3F5297, 0xFF2C3A6B, 0xFF5468B4, 0xFF5268B6, 0xFF2C3A6B, 0xFF4A5FB0},
+        {0xFF8A3A3A, 0xFF5E2626, 0xFFB45454, 0xFFB65252, 0xFF5E2626, 0xFFB04A4A},
+        {0xFF3F7A52, 0xFF2C5239, 0xFF54B472, 0xFF52B66B, 0xFF2C5239, 0xFF4AB066},
+        {0xFF2E2E3E, 0xFF1C1C28, 0xFF4A4A66, 0xFF484866, 0xFF1C1C28, 0xFF5A5A88},
+        {0xFF6A3F97, 0xFF47296B, 0xFF8C54B4, 0xFF8A52B6, 0xFF47296B, 0xFF7F4AB0},
+    };
+    private static final String UI_PREFS = "bunny_ui";
+    static int sTheme = 0;
+
+    static void setThemeColors(int idx) {
+        if (idx < 0 || idx >= THEMES.length) idx = 0;
+        int[] t = THEMES[idx];
+        sTheme = idx;
+        PANEL = t[0]; PANEL_DARK = t[1]; PANEL_LIT = t[2]; BUTTON = t[3]; WELL = t[4]; SELECTED = t[5];
+    }
+
+    static void applyTheme(Activity act, int idx) {
+        setThemeColors(idx);
+        try { act.getSharedPreferences(UI_PREFS, Activity.MODE_PRIVATE).edit().putInt("theme", sTheme).apply(); }
+        catch (Throwable t) { }
+    }
+
+    private static void restoreTheme(Activity act) {
+        try { setThemeColors(act.getSharedPreferences(UI_PREFS, Activity.MODE_PRIVATE).getInt("theme", 0)); }
+        catch (Throwable t) { }
+    }
 
     private static Activity sActivity;
     static View sOverlay;
@@ -416,7 +455,7 @@ public class CheatBridge {
     }
 
     private static final class Section {
-        static final int ITEM = 0, NPC = 1, POWER = 2, FOLDERS = 3, BUFF = 4;
+        static final int ITEM = 0, NPC = 1, POWER = 2, FOLDERS = 3, BUFF = 4, TOOLS = 5;
 
         final String title;
         final int kind;
@@ -497,6 +536,10 @@ public class CheatBridge {
         }
 
         int[] powerGroups;
+
+        static Section tools(String title, int iconItem) {
+            return new Section(title, TOOLS, ALL_CLASSES, null, null, null, iconItem, 0);
+        }
 
         static Section powers(String title, int iconItem, int... groups) {
             Section s = new Section(title, POWER, ALL_CLASSES, null, null, null, iconItem, 0);
@@ -610,6 +653,7 @@ public class CheatBridge {
     private static Section[] sections() {
         ArrayList<Section> l = new ArrayList<Section>();
         l.add(Section.powers(tr("Superpowers"), 3601, G_PLAYER, G_WORLD, G_EVENTS));
+        l.add(Section.tools(tr("ToolsTitle"), 2997));
 
         Section[] items = {
             Section.items(tr("AllItems"), ALL_CLASSES, "ic_sec_tudo_item", 0, 9999),
@@ -666,7 +710,7 @@ public class CheatBridge {
         "StopBiomeSpread", "StopEvents",
         "BloodMoon", "SolarEclipse", "SlimeRain", "GoblinArmy", "FrostLegion",
         "Pirates", "MartianMadness", "PumpkinMoon", "FrostMoon", "Party",
-        "Sandstorm",
+        "Sandstorm", "FreeCam",
     };
     private static final String[] POWER_DESC = {
         "ExtraDamageDescription",
@@ -705,6 +749,7 @@ public class CheatBridge {
         "MoonEventDescription",
         "PartyDescription",
         "SandstormDescription",
+        "FreeCamDescription",
     };
     private static final String[][] POWER_LEVELS = {
         {"x2", "x5", "x10"}, {"x2", "x3"}, {"x2", "x3"},
@@ -718,6 +763,7 @@ public class CheatBridge {
         {},
         {"On"}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+        {"On"},
     };
     private static final int[] POWER_ICON = {
         1301,
@@ -756,6 +802,7 @@ public class CheatBridge {
         1958,
         3749,
         857,
+        2997,
     };
 
     private static final int P_NO_SPAWNS = 15;
@@ -780,7 +827,7 @@ public class CheatBridge {
     private static final int G_PLAYER = 0, G_WORLD = 1, G_EVENTS = 2;
     private static final String[] POWER_GROUP_NAME = {"Player", "World", "Events"};
     private static final int[][] POWER_GROUPS = {
-        {4, 21, 0, 1, 2, 6, 9, 5, 11, 7, 8, 10, 16, 17},
+        {4, 21, 0, 1, 2, 6, 9, 36, 5, 11, 7, 8, 10, 16, 17},
         {18, 14, 19, 20, 23},
         {24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35},
     };
@@ -1392,6 +1439,7 @@ public class CheatBridge {
     public static void install(final Activity act) {
         sActivity = act;
         MenuLocalization.initialize(act);
+        restoreTheme(act);
         readDevSettings(act);
         if (sMenuOn) {
             try { restorePowers(act); } catch (Throwable t) { }
@@ -2199,6 +2247,7 @@ public class CheatBridge {
         final Section s = all[index];
         content.removeAllViews();
         if (s.kind == Section.POWER) { showPowers(act, content, s); return; }
+        if (s.kind == Section.TOOLS) { ExtraTools.show(act, content); return; }
         if (s.modsRoot) { showMods(act, content, s, index); return; }
         showBrowser(act, content, s, index);
     }
