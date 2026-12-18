@@ -2,6 +2,8 @@ name: build-libbunny
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -9,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -34,12 +36,22 @@ jobs:
       - name: Collect libbunny.so
         run: |
           mkdir -p out
-          find app/build -name libbunny.so -path '*arm64-v8a*' -exec cp --parents {} out/ \;
-          find out -type f
+          find app/build -name libbunny.so -path '*arm64-v8a*' -exec cp {} out/libbunny.so \; -quit
+          ls -la out
 
       - uses: actions/upload-artifact@v4
         with:
           name: libbunny
-          path: out/
+          path: out/libbunny.so
           if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            app/.cxx/**/*.txt
+            app/build/outputs/logs/**
+          if-no-files-found: ignore
           
